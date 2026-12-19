@@ -65,6 +65,8 @@ impl SessionManager {
     app: &AppHandle,
     raw_provider: &str,
     raw_alias: &str,
+    raw_remark: Option<&str>,
+    raw_tags: Option<Vec<String>>,
     raw_proxy_url: Option<&str>,
     raw_timezone: Option<&str>,
     raw_cookies: Option<&str>,
@@ -88,6 +90,91 @@ impl SessionManager {
       .await?;
     crate::observability::record_feature("account.create");
     Ok(snap_opt.unwrap_or(self.get_snapshot().await))
+  }
+
+  /// 批量创建账号位：只建空账号（备注=账号名/邮箱），不含密码/Cookie，用户之后逐个登录。
+  #[allow(clippy::too_many_arguments)]
+  pub async fn batch_add_account_slots(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    raw_provider: &str,
+    aliases: Vec<String>,
+    raw_proxy_url: Option<&str>,
+    raw_timezone: Option<&str>,
+    raw_proxy_pool_id: Option<&str>,
+    raw_proxy_pool_node_id: Option<&str>,
+    proxy_via_relay: Option<bool>,
+  ) -> Result<crate::storage::BatchImportAccountsResult, String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut names: Vec<String> = Vec::new();
+    for raw in &aliases {
+      let name: String = raw.trim().chars().take(60).collect();
+      if name.is_empty() {
+        continue;
+      }
+      if seen.insert(name.to_lowercase()) {
+        names.push(name);
+      }
+    }
+    if names.is_empty() {
+      return Err("请先粘贴账号名或邮箱（一行一个）".to_string());
+    }
+    if names.len() > 100 {
+      return Err("单次批量创建最多支持 100 个账号".to_string());
+    }
+    let total = names.len();
+    let mut results = Vec::with_capacity(total);
+    let mut succeeded = 0usize;
+    for (index, alias) in names.into_iter().enumerate() {
+      match self
+        .add_account_inner(
+          app,
+          raw_provider,
+          &alias,
+          raw_proxy_url,
+          raw_timezone,
+          None,
+          raw_proxy_pool_id,
+          raw_proxy_pool_node_id,
+          proxy_via_relay,
+          false,
+        )
+        .await
+      {
+        Ok((_, key, resolved_alias, _)) => {
+          succeeded += 1;
+          results.push(crate::storage::BatchImportAccountItemResult {
+            index,
+            alias: resolved_alias,
+            ok: true,
+            uuid: Some(key.uuid),
+            error: None,
+          });
+        }
+        Err(err) => {
+          results.push(crate::storage::BatchImportAccountItemResult {
+            index,
+            alias,
+            ok: false,
+            uuid: None,
+            error: Some(err),
+          });
+        }
+      }
+    }
+    if succeeded > 0 {
+      crate::observability::record_feature("account.batch_create_slots");
+      self.schedule_auth_cloud_push(app);
+    }
+    let snapshot = self.get_snapshot().await;
+    self.emit_snapshot(app, &snapshot);
+    Ok(crate::storage::BatchImportAccountsResult {
+      snapshot,
+      total,
+      succeeded,
+      failed: total - succeeded,
+      results,
+    })
   }
 
   #[allow(clippy::too_many_arguments)]
@@ -210,6 +297,8 @@ impl SessionManager {
         provider_id: provider_id.clone(),
         uuid: uuid.clone(),
         alias,
+        remark: None,
+        tags: Vec::new(),
         created_at_ms: now_ms(),
         auto_alias,
         proxy_url,
@@ -626,6 +715,19 @@ impl SessionManager {
     if !alias.is_empty() {
       updated.alias = alias.to_string();
       updated.auto_alias = false;
+    }
+    if let Some(raw_remark) = raw_remark {
+      let remark: String = raw_remark.trim().chars().take(200).collect();
+      updated.remark = if remark.is_empty() { None } else { Some(remark) };
+    }
+    if let Some(raw_tags) = raw_tags {
+      let mut seen = std::collections::HashSet::new();
+      updated.tags = raw_tags
+        .iter()
+        .map(|t| t.trim().chars().take(30).collect::<String>())
+        .filter(|t| !t.is_empty() && seen.insert(t.to_lowercase()))
+        .take(10)
+        .collect();
     }
 
     if let Some(raw_pid) = raw_proxy_pool_id {

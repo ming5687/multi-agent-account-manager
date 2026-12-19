@@ -795,6 +795,7 @@ pub fn desktop_tools_to_mcp_list() -> Vec<Value> {
 }
 
 pub struct LocalMcpServerRuntime {
+  app: StdMutex<Option<tauri::AppHandle>>,
   config: StdMutex<LocalMcpServerConfig>,
   running: AtomicBool,
   last_error: StdMutex<Option<String>>,
@@ -812,6 +813,7 @@ impl LocalMcpServerRuntime {
       initial_cfg.token = generate_bridge_token();
     }
     Arc::new(Self {
+      app: StdMutex::new(None),
       config: StdMutex::new(initial_cfg),
       running: AtomicBool::new(false),
       last_error: StdMutex::new(None),
@@ -848,8 +850,12 @@ impl LocalMcpServerRuntime {
   pub async fn sync_with_config(
     self: &Arc<Self>,
     mgr: Arc<SessionManager>,
+    app: tauri::AppHandle,
     mut next_cfg: LocalMcpServerConfig,
   ) {
+    if let Ok(mut g) = self.app.lock() {
+      *g = Some(app);
+    }
     let _guard = self.lifecycle_lock.lock().await;
     self.stop();
     if let Some(prev) = self.server_handle.lock().await.take() {
@@ -897,8 +903,9 @@ impl LocalMcpServerRuntime {
               Ok((stream, _)) => {
                 let mgr_conn = Arc::clone(&mgr);
                 let tok = expected_token.clone();
+                let app_conn = rt.app.lock().ok().and_then(|g| g.clone());
                 tauri::async_runtime::spawn(async move {
-                  let _ = handle_local_mcp_http(stream, mgr_conn, &tok).await;
+                  let _ = handle_local_mcp_http(stream, mgr_conn, app_conn, &tok).await;
                 });
               }
               Err(err) => {
@@ -1037,9 +1044,122 @@ async fn read_http_request(stream: &mut TcpStream) -> Result<(String, HashMap<St
   Ok((req_line, headers, body))
 }
 
+
+pub fn muse_account_tools_list() -> Vec<Value> {
+  vec![
+    json!({
+      "name": "list_muse_accounts",
+      "description": "列出叠号中的 Muse 账号（uuid、别名、备注、登录态、已用百分比）",
+      "inputSchema": { "type": "object", "properties": {} }
+    }),
+    json!({
+      "name": "send_muse_task",
+      "description": "给指定 Muse 账号发送任务消息（异步，之后用 get_muse_reply 取回复）",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "uuid": { "type": "string", "description": "list_muse_accounts 返回的账号 uuid" },
+          "content": { "type": "string", "description": "任务内容" }
+        },
+        "required": ["uuid", "content"]
+      }
+    }),
+    json!({
+      "name": "get_muse_reply",
+      "description": "取指定 Muse 账号最近一条回复及状态（done/streaming/error）",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "uuid": { "type": "string", "description": "账号 uuid" }
+        },
+        "required": ["uuid"]
+      }
+    }),
+  ]
+}
+
+async fn handle_muse_account_tool(
+  mgr: &Arc<SessionManager>,
+  app: Option<&tauri::AppHandle>,
+  tool_name: &str,
+  args: &Value,
+) -> (String, bool) {
+  let snap = mgr.get_snapshot().await;
+  match tool_name {
+    "list_muse_accounts" => {
+      let accounts: Vec<Value> = snap
+        .accounts
+        .iter()
+        .filter(|a| a.provider_id.is_muse())
+        .map(|a| {
+          json!({
+            "uuid": a.uuid,
+            "alias": a.alias,
+            "remark": a.remark,
+            "authState": format!("{:?}", a.auth_state),
+            "quotaPercent": a.quota_percent,
+            "quotaText": a.quota_text,
+          })
+        })
+        .collect();
+      (json!({ "accounts": accounts }).to_string(), false)
+    }
+    "send_muse_task" => {
+      let Some(app) = app else {
+        return ("叠号 AppHandle 未就绪，无法发送".to_string(), true);
+      };
+      let cu = mgr.get_computer_use_settings().await;
+      if !cu.enabled {
+        return ("叠号中尚未开启「允许 AI 助手控制当前电脑」开关。".to_string(), true);
+      }
+      if matches!(cu.approval_mode, ComputerUseApprovalMode::AlwaysAsk) {
+        return ("本地 MCP 通道处于「每次询问」安全模式，请在叠号设置中调整权限策略后再调用。".to_string(), true);
+      }
+      let uuid = args.get("uuid").and_then(|v| v.as_str()).unwrap_or("").trim();
+      let content = args.get("content").and_then(|v| v.as_str()).unwrap_or("").trim();
+      if uuid.is_empty() || content.is_empty() {
+        return ("uuid 与 content 不能为空".to_string(), true);
+      }
+      if !snap.accounts.iter().any(|a| a.provider_id.is_muse() && a.uuid == uuid) {
+        return (format!("未找到 Muse 账号 {uuid}"), true);
+      }
+      match mgr.send_direct_message(app, "muse", uuid, content, None).await {
+        Ok(_) => (
+          json!({ "ok": true, "uuid": uuid, "hint": "已发送，用 get_muse_reply 轮询回复" }).to_string(),
+          false,
+        ),
+        Err(err) => (err, true),
+      }
+    }
+    "get_muse_reply" => {
+      let uuid = args.get("uuid").and_then(|v| v.as_str()).unwrap_or("").trim();
+      let chat = snap.cue_direct_chats.iter().find(|c| {
+        c.account_uuid == uuid
+          && c.provider_id.as_ref().map(|p| p.is_muse()).unwrap_or(true)
+      });
+      match chat.and_then(|c| c.messages.iter().rev().find(|m| m.role != "user")) {
+        Some(msg) => (
+          json!({
+            "uuid": uuid,
+            "status": format!("{:?}", msg.status),
+            "content": msg.content,
+            "error": msg.error,
+            "createdAtMs": msg.created_at_ms,
+          })
+          .to_string(),
+          false,
+        ),
+        None => (json!({ "uuid": uuid, "status": "none", "content": "" }).to_string(), false),
+      }
+    }
+    _ => (format!("未知工具 {tool_name}"), true),
+  }
+}
+
 async fn handle_local_mcp_http(
   mut stream: TcpStream,
   mgr: Arc<SessionManager>,
+  app: Option<tauri::AppHandle>,
   expected_token: &str,
 ) -> Result<(), String> {
   let (req_line, headers, body) = read_http_request(&mut stream).await?;
@@ -1097,11 +1217,26 @@ async fn handle_local_mcp_http(
     "tools/list" => json!({
       "jsonrpc": "2.0",
       "id": id,
-      "result": { "tools": desktop_tools_to_mcp_list() }
+      "result": { "tools": {
+        let mut tools = desktop_tools_to_mcp_list();
+        tools.extend(muse_account_tools_list());
+        tools
+      } }
     }),
     "tools/call" => {
       let tool_name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
       let tool_args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+      if matches!(tool_name, "list_muse_accounts" | "send_muse_task" | "get_muse_reply") {
+        let (text, is_error) = handle_muse_account_tool(&mgr, app.as_ref(), tool_name, &tool_args).await;
+        json!({
+          "jsonrpc": "2.0",
+          "id": id,
+          "result": {
+            "content": [{ "type": "text", "text": text }],
+            "isError": is_error
+          }
+        })
+      } else {
       let cu_settings = mgr.get_computer_use_settings().await;
       if !cu_settings.enabled {
         json!({
@@ -1159,6 +1294,7 @@ async fn handle_local_mcp_http(
             }
           }),
         }
+      }
       }
     }
     other => json!({

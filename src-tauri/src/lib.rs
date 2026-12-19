@@ -96,9 +96,38 @@ async fn add_account(
       &app,
       &provider_id,
       &alias,
+      remark.as_deref(),
+      tags,
       proxy_url.as_deref(),
       timezone.as_deref(),
       raw_cookies.as_deref(),
+      proxy_pool_id.as_deref(),
+      proxy_pool_node_id.as_deref(),
+      proxy_via_relay,
+    )
+    .await
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn batch_add_account_slots(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  provider_id: String,
+  aliases: Vec<String>,
+  proxy_url: Option<String>,
+  timezone: Option<String>,
+  proxy_pool_id: Option<String>,
+  proxy_pool_node_id: Option<String>,
+  proxy_via_relay: Option<bool>,
+) -> Result<crate::storage::BatchImportAccountsResult, String> {
+  mgr
+    .batch_add_account_slots(
+      &app,
+      &provider_id,
+      aliases,
+      proxy_url.as_deref(),
+      timezone.as_deref(),
       proxy_pool_id.as_deref(),
       proxy_pool_node_id.as_deref(),
       proxy_via_relay,
@@ -114,6 +143,8 @@ async fn rename_account(
   provider_id: String,
   uuid: String,
   alias: String,
+  remark: Option<String>,
+  tags: Option<Vec<String>>,
   proxy_url: Option<String>,
   timezone: Option<String>,
   proxy_pool_id: Option<String>,
@@ -3420,6 +3451,7 @@ pub fn run() {
       get_manager_state,
       select_provider,
       add_account,
+      batch_add_account_slots,
       rename_account,
       test_account_proxy,
       update_relay_proxy_settings,

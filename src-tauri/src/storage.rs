@@ -952,6 +952,10 @@ pub struct AccountRecord {
   pub provider_id: ProviderId,
   pub uuid: String,
   pub alias: String,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub remark: Option<String>,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub tags: Vec<String>,
   pub created_at_ms: u64,
   #[serde(default)]
   pub auto_alias: bool,
@@ -2026,6 +2030,23 @@ fn migrate_from_value(root: impl std::borrow::Borrow<Value>) -> Result<(Accounts
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| format!("账号 {}", &uuid[..8]));
+      let remark = item_obj
+        .get("remark")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().chars().take(200).collect::<String>())
+        .filter(|s| !s.is_empty());
+      let tags: Vec<String> = item_obj
+        .get("tags")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+          arr.iter()
+            .filter_map(|v| v.as_str())
+            .map(|s| s.trim().chars().take(30).collect::<String>())
+            .filter(|s| !s.is_empty())
+            .take(10)
+            .collect()
+        })
+        .unwrap_or_default();
       let created_at_ms = item_obj
         .get("createdAtMs")
         .or_else(|| item_obj.get("created_at_ms"))
@@ -2165,6 +2186,8 @@ fn migrate_from_value(root: impl std::borrow::Borrow<Value>) -> Result<(Accounts
         provider_id,
         uuid,
         alias,
+        remark,
+        tags,
         created_at_ms,
         auto_alias,
         proxy_url,

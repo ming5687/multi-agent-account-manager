@@ -276,8 +276,24 @@ function parseBatchCookieItems(
   return out;
 }
 
+function parseBatchSlotNames(rawText: string): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const line of rawText.split(/[\r\n,;，；]+/)) {
+    const name = line.trim().slice(0, 60);
+    if (!name) continue;
+    const key = name.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(name);
+  }
+  return out;
+}
+
 type AccountDraft = {
   draft: string;
+  remarkDraft?: string;
+  tagsDraft?: string;
   proxyDraft: string;
   proxyViaRelayDraft?: boolean;
   proxyPoolIdDraft: string;
@@ -286,6 +302,7 @@ type AccountDraft = {
   cookieDraft?: string;
   cookieImporting?: boolean;
   batchMode?: boolean;
+  batchKind?: "cookie" | "slots";
   batchTextDraft?: string;
   batchFiles?: BatchCookieItemDraft[];
   batchResult?: BatchImportAccountsUiResult | null;
@@ -2987,6 +3004,93 @@ const mobileCollapsedGroups = new Set<string>(loadStringSetStorage(MOBILE_COLLAP
 type DesktopTab = "chats" | "contacts" | "pools" | "notes" | (string & {});
 let desktopTab: DesktopTab = "chats";
 let desktopSearchQuery = "";
+let accountSortMode: "manual" | "quota" = (() => {
+  try { return localStorage.getItem("maam.accountSortMode") === "quota" ? "quota" : "manual"; } catch { return "manual"; }
+})();
+let accountTagFilter = "";
+let loginCheckResult = "";
+let loginCheckBusy = false;
+let usageHistoryOpen = false;
+const USAGE_HISTORY_KEY = "maam.usageHistory.v1";
+type UsageHistory = Record<string, Array<{ d: string; p: number }>>;
+function loadUsageHistory(): UsageHistory {
+  try { return JSON.parse(localStorage.getItem(USAGE_HISTORY_KEY) || "{}") as UsageHistory; } catch { return {}; }
+}
+function recordUsageHistory(state: ManagerSnapshot): void {
+  const today = new Date().toISOString().slice(0, 10);
+  const hist = loadUsageHistory();
+  let changed = false;
+  for (const acc of state.accounts) {
+    const pct = acc.quotaDetail?.planUsedPercent ?? acc.quotaPercent;
+    if (pct == null) continue;
+    const key = `${acc.providerId}:${acc.uuid}`;
+    const arr = hist[key] ?? [];
+    const last = arr[arr.length - 1];
+    if (last?.d === today) {
+      if (last.p !== pct) { last.p = pct; changed = true; }
+    } else {
+      arr.push({ d: today, p: pct });
+      hist[key] = arr.slice(-30);
+      changed = true;
+    }
+  }
+  if (changed) {
+    try { localStorage.setItem(USAGE_HISTORY_KEY, JSON.stringify(hist)); } catch { /* ignore */ }
+  }
+}
+function accountUsedPercent(acc: AccountRecord): number | null {
+  return acc.quotaDetail?.planUsedPercent ?? acc.quotaPercent ?? null;
+}
+function resetWithin24h(acc: AccountRecord): boolean {
+  const text = `${acc.quotaDetail?.planSubtext ?? ""} ${acc.quotaText ?? ""}`;
+  const m = text.match(/(\d{4})[-\/](\d{1,2})[-\/](\d{1,2})(?:[ T](\d{1,2}):(\d{2}))?/);
+  if (m) {
+    const ts = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]), Number(m[4] ?? 0), Number(m[5] ?? 0)).getTime();
+    const diff = ts - Date.now();
+    return diff >= 0 && diff <= 24 * 3600 * 1000;
+  }
+  const h = text.match(/(\d+(?:\.\d+)?)\s*(?:小时|h\b)/i);
+  if (h && /重置|reset/i.test(text)) return Number(h[1]) <= 24;
+  return false;
+}
+function accountMatchesQuery(acc: AccountRecord, q: string): boolean {
+  if (!q) return true;
+  return (
+    acc.alias.toLowerCase().includes(q) ||
+    (acc.remark ?? "").toLowerCase().includes(q) ||
+    (acc.tags ?? []).some((tg) => tg.toLowerCase().includes(q)) ||
+    (acc.quotaText ?? "").toLowerCase().includes(q) ||
+    (acc.proxyUrl ?? "").toLowerCase().includes(q)
+  );
+}
+function sortAccountsByQuota(accs: AccountRecord[]): AccountRecord[] {
+  if (accountSortMode !== "quota") return accs;
+  return [...accs].sort((a, b) => {
+    const pa = accountUsedPercent(a);
+    const pb = accountUsedPercent(b);
+    if (pa == null && pb == null) return 0;
+    if (pa == null) return 1;
+    if (pb == null) return -1;
+    return pa - pb;
+  });
+}
+function renderUsageHistoryHtml(state: ManagerSnapshot): string {
+  const hist = loadUsageHistory();
+  const rows = state.accounts
+    .map((acc) => {
+      const arr = hist[`${acc.providerId}:${acc.uuid}`] ?? [];
+      if (!arr.length) return "";
+      const bars = arr
+        .map((pt) => `<span class="usage-bar" style="height:${Math.max(4, Math.min(100, pt.p))}%" title="${escapeHtml(pt.d)} ${pt.p}%"></span>`)
+        .join("");
+      return `<div class="usage-history-row"><span class="usage-history-name">${escapeHtml(acc.alias)}</span><span class="usage-bars">${bars}</span><span class="usage-history-last">${arr[arr.length - 1].p}%</span></div>`;
+    })
+    .filter(Boolean)
+    .join("");
+  return rows
+    ? `<div class="usage-history-box"><div class="usage-history-title">${tHtml("用量历史（每日已用百分比）")}</div>${rows}</div>`
+    : `<div class="usage-history-box">${tHtml("暂无用量历史，刷额度后开始记录")}</div>`;
+}
 let desktopQuickMenuOpen = false;
 let desktopDrawerOpen = false;
 type DesktopSplitViewMode = "both" | "left" | "right";
@@ -5016,15 +5120,15 @@ function renderDesktopContactsTab(
   const sectionsHtml = enabledProviders
     .map((p, pIdx) => {
       const pAccounts = state.accounts.filter((a) => a.providerId === p.id);
-      const filtered = q
-        ? pAccounts.filter(
-            (a) =>
-              a.alias.toLowerCase().includes(q) ||
+      const filtered = sortAccountsByQuota(
+        pAccounts.filter(
+          (a) =>
+            (!accountTagFilter || (a.tags ?? []).includes(accountTagFilter)) &&
+            (accountMatchesQuery(a, q) ||
               p.name.toLowerCase().includes(q) ||
-              p.shortName.toLowerCase().includes(q) ||
-              (a.proxyUrl ?? "").toLowerCase().includes(q)
-          )
-        : pAccounts;
+              p.shortName.toLowerCase().includes(q))
+        )
+      );
       if (q && filtered.length === 0 && !p.name.toLowerCase().includes(q)) {
         return "";
       }
@@ -5103,6 +5207,13 @@ function renderDesktopContactsTab(
                                     <span class="wx-contact-name">${escapeHtml(localizeAccountAlias(acc.alias))}</span>
                                   </div>
                                   <div class="wx-contact-sub ${presence.state === "limited" ? "limited" : isAlertSub ? "warn" : ""}">${escapeHtml(subParts.join(" · ") || t("点击打开会话"))}</div>
+                                  ${acc.remark ? `<div class="account-remark" title="${escapeHtml(acc.remark)}">${escapeHtml(acc.remark)}</div>` : ""}
+          ${(acc.tags ?? []).length ? `<div class="account-tags">${(acc.tags ?? []).map((tg) => `<span class="account-tag">#${escapeHtml(tg)}</span>`).join("")}</div>` : ""}
+          ${(() => { const pct = accountUsedPercent(acc); return pct != null && pct >= 90 ? `<div class="quota-alert-line">${tHtml("已用 {0}%，快没了", pct)}</div>` : ""; })()}
+          ${resetWithin24h(acc) ? `<div class="quota-reset-line">${tHtml("24 小时内重置")}</div>` : ""}
+                                  ${(acc.tags ?? []).length ? `<div class="account-tags">${(acc.tags ?? []).map((tg) => `<span class="account-tag">#${escapeHtml(tg)}</span>`).join("")}</div>` : ""}
+                                  ${(() => { const pct = accountUsedPercent(acc); return pct != null && pct >= 90 ? `<div class="quota-alert-line">${tHtml("已用 {0}%，快没了", pct)}</div>` : ""; })()}
+                                  ${resetWithin24h(acc) ? `<div class="quota-reset-line">${tHtml("24 小时内重置")}</div>` : ""}
                                   ${renderSidebarQuotaStrip(acc, sidebarQuota)}
                                 </div>
                                 <div class="wx-row-ops row-ops">
@@ -5243,7 +5354,22 @@ function renderDesktopContactsTab(
       <button id="sync-all-btn" class="wx-tool-chip" title="${tHtml("刷新全平台可用额度")}" type="button">${ICON_REFRESH}<span>${tHtml("刷额度")}</span></button>
       <button id="open-dashboard-btn" class="wx-tool-chip ${alertCount > 0 ? "has-alert" : ""}" title="${tHtml("额度与登录态总览看板")}" type="button"><span>${tHtml("总览")}</span>${alertCount > 0 ? `<span class="wx-tool-alert-dot">${alertCount > 99 ? "99+" : alertCount}</span>` : ""}</button>
       <button class="wx-tool-chip" data-desktop-quick-action="custom-provider" title="${tHtml("添加自定义隔离网页站点")}" type="button">${ICON_PLUS}<span>${tHtml("自定义站点")}</span></button>
+      <select id="account-sort-select" class="wx-tool-select" title="${tHtml("账号排序")}">
+        <option value="manual" ${accountSortMode === "manual" ? "selected" : ""}>${tHtml("手动顺序")}</option>
+        <option value="quota" ${accountSortMode === "quota" ? "selected" : ""}>${tHtml("剩得多在前")}</option>
+      </select>
+      <select id="account-tag-select" class="wx-tool-select" title="${tHtml("标签分组")}">
+        <option value="">${tHtml("全部标签")}</option>
+        ${[...new Set(state.accounts.flatMap((a) => a.tags ?? []))].sort().map((tg) => `<option value="${escapeHtml(tg)}" ${accountTagFilter === tg ? "selected" : ""}>#${escapeHtml(tg)}</option>`).join("")}
+      </select>
+      <button id="check-login-btn" class="wx-tool-chip" type="button" ${loginCheckBusy ? "disabled" : ""}>${loginCheckBusy ? tHtml("检查中...") : tHtml("查登录状态")}</button>
+      <button id="export-config-btn" class="wx-tool-chip" type="button">${tHtml("导出配置")}</button>
+      <button id="import-config-btn" class="wx-tool-chip" type="button">${tHtml("导入配置")}</button>
+      <input id="import-config-file" type="file" accept=".json,application/json" hidden />
+      <button id="usage-history-btn" class="wx-tool-chip ${usageHistoryOpen ? "active" : ""}" type="button">${tHtml("用量历史")}</button>
     </div>
+    ${loginCheckResult ? `<div class="login-check-result">${escapeHtml(loginCheckResult)}</div>` : ""}
+    ${usageHistoryOpen ? renderUsageHistoryHtml(state) : ""}
     <div class="wx-contacts-scroll-body">
       ${sectionsHtml}
       ${extSectionHtml}
@@ -9275,10 +9401,13 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
       : null;
     const cookieInfo = currentAcc ? formatCookieExpiry(currentAcc) : null;
     const accountModal = modal;
-    const isBatch = hasProExtensions() && creating && Boolean(accountModal.batchMode);
-    const batchItems = isBatch
+    const isSlotsBatch = creating && Boolean(accountModal.batchMode) && accountModal.batchKind === "slots";
+    const isBatch = creating && Boolean(accountModal.batchMode) && (isSlotsBatch || hasProExtensions());
+    const batchSlotNames = isSlotsBatch ? parseBatchSlotNames(accountModal.batchTextDraft ?? "") : [];
+    const batchItems = isBatch && !isSlotsBatch
       ? parseBatchCookieItems(accountModal.batchTextDraft ?? "", accountModal.batchFiles ?? [])
       : [];
+    const batchCount = isSlotsBatch ? batchSlotNames.length : batchItems.length;
     const pools = state.proxyPools ?? [];
     const selectedPool = accountModal.proxyPoolIdDraft
       ? pools.find((pl) => pl.id === accountModal.proxyPoolIdDraft) ?? null
@@ -9304,13 +9433,18 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
       <div class="${modalOverlayClass()}" role="dialog" aria-modal="true">
         <div class="modal-card">
           <div class="modal-title">${title}</div>
-          ${creating && hasProExtensions() ? `
+          ${creating ? `
             <div class="settings-tabs" role="tablist" style="margin-bottom:10px;">
               <button class="settings-tab-btn${!isBatch ? " active" : ""}" type="button" data-add-mode="single" ${saving ? "disabled" : ""}>${tHtml("单个创建")}</button>
-              <button class="settings-tab-btn${isBatch ? " active" : ""}" type="button" data-add-mode="batch" ${saving ? "disabled" : ""}>${tHtml("批量导入 Cookie")}</button>
+              <button class="settings-tab-btn${isSlotsBatch ? " active" : ""}" type="button" data-add-mode="slots" ${saving ? "disabled" : ""}>${tHtml("批量建账号位")}</button>
+              ${hasProExtensions() ? `<button class="settings-tab-btn${isBatch && !isSlotsBatch ? " active" : ""}" type="button" data-add-mode="batch" ${saving ? "disabled" : ""}>${tHtml("批量导入 Cookie")}</button>` : ""}
             </div>
           ` : ""}
-          ${!isBatch ? `<input id="modal-alias-input" class="modal-input" maxlength="60" placeholder="${aliasPlaceholder}" aria-label="${tHtml("备注名称")}" value="${escapeHtml(modal.draft)}" ${saving ? "disabled" : ""} />` : ""}
+          ${!isBatch ? `<input id="modal-alias-input" class="modal-input" maxlength="60" placeholder="${aliasPlaceholder}" aria-label="${tHtml("备注名称")}" value="${escapeHtml(modal.draft)}" ${saving ? "disabled" : ""} />
+          ${!creating ? `<label class="modal-desc" for="modal-remark-input">${tHtml("账号备注（用途、重置日、归属等，可选）")}</label>
+          <input id="modal-remark-input" class="modal-input" maxlength="200" placeholder="${tHtml("例如：主力号 · 每周三重置")}" value="${escapeHtml(modal.remarkDraft ?? "")}" ${saving ? "disabled" : ""} />
+          <label class="modal-desc" for="modal-tags-input">${tHtml("标签（逗号分隔，可选）")}</label>
+          <input id="modal-tags-input" class="modal-input" maxlength="120" placeholder="${tHtml("例如：主力, 备用")}" value="${escapeHtml(modal.tagsDraft ?? "")}" ${saving ? "disabled" : ""} />` : ""}` : ""}
           ${supportsProxy ? `
             ${pools.length > 0 ? `
               <label class="modal-desc" for="modal-proxy-pool-select">${tHtml("代理方式（绑定代理池或使用独立代理）")}</label>
@@ -9401,15 +9535,15 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           ${isBatch ? `
             <div class="cookie-import-section">
               <div class="setting-field-head" style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px;">
-                <label class="modal-desc" for="modal-batch-cookie-input" style="margin:0;">${tHtml("批量粘贴或导入多份 Cookie（每行 1 个账号，或用 --- 分隔 Netscape / JSON）")}</label>
-                <div style="display:flex;gap:6px;flex-shrink:0;">
+                <label class="modal-desc" for="modal-batch-cookie-input" style="margin:0;">${isSlotsBatch ? tHtml("批量粘贴账号名或邮箱（一行一个，只建账号位，之后逐个登录）") : tHtml("批量粘贴或导入多份 Cookie（每行 1 个账号，或用 --- 分隔 Netscape / JSON）")}</label>
+                ${isSlotsBatch ? "" : `<div style="display:flex;gap:6px;flex-shrink:0;">
                   <input id="modal-batch-cookie-files" type="file" multiple accept=".json,.txt" style="display:none" />
                   <button id="modal-batch-file-btn" class="btn mini-test-btn" type="button" ${saving ? "disabled" : ""}>${tHtml("选择多个文件")}</button>
                   ${(accountModal.batchFiles?.length ?? 0) > 0 ? `<button id="modal-batch-file-clear" class="btn mini-test-btn" type="button" ${saving ? "disabled" : ""}>${tHtml("清空文件 ({0})", String(accountModal.batchFiles?.length ?? 0))}</button>` : ""}
-                </div>
+                </div>`}
               </div>
-              <textarea id="modal-batch-cookie-input" class="modal-textarea compact-cookie-textarea" rows="5" placeholder="${tHtml("每行一条：a=1; b=2 或 备注----a=1; b=2\n多份 Netscape / JSON 可用独立行 --- 分隔，或直接点右上角批量选择多个 Cookie 文件")}" ${saving ? "disabled" : ""}>${escapeHtml(accountModal.batchTextDraft ?? "")}</textarea>
-              <div class="modal-hint" id="modal-batch-count-hint">${tHtml("已识别 {0} 个待导入账号（将统一应用上方代理与时区设置，备注留空自动提取登录邮箱）", String(batchItems.length))}</div>
+              <textarea id="modal-batch-cookie-input" class="modal-textarea compact-cookie-textarea" rows="5" placeholder="${isSlotsBatch ? tHtml("一行一个账号名或邮箱，例如：\nMuse1号\nMuse2号\nname@example.com") : tHtml("每行一条：a=1; b=2 或 备注----a=1; b=2\n多份 Netscape / JSON 可用独立行 --- 分隔，或直接点右上角批量选择多个 Cookie 文件")}" ${saving ? "disabled" : ""}>${escapeHtml(accountModal.batchTextDraft ?? "")}</textarea>
+              <div class="modal-hint" id="modal-batch-count-hint">${isSlotsBatch ? tHtml("已识别 {0} 个账号位（将统一应用上方代理与时区设置，不含密码/Cookie，建好后逐个登录）", String(batchCount)) : tHtml("已识别 {0} 个待导入账号（将统一应用上方代理与时区设置，备注留空自动提取登录邮箱）", String(batchCount))}</div>
               ${accountModal.batchResult ? `
                 <div class="cookie-detail-box ${accountModal.batchResult.failed > 0 ? "warn" : "ok"}" style="margin-top:8px;flex-direction:column;align-items:flex-start;gap:4px;">
                   <div><strong>${tHtml("导入结果：成功 {0} 个，失败 {1} 个", String(accountModal.batchResult.succeeded), String(accountModal.batchResult.failed))}</strong></div>
@@ -9439,7 +9573,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           <div class="modal-footer">
             ${!creating && currentAcc ? `<div class="modal-footer-left"><button id="modal-clear-data-btn" class="btn danger-outline" type="button" ${saving ? "disabled" : ""}>${modal.confirmClear ? t("确认清空？") : t("清空登录缓存")}</button><button class="btn danger-outline" data-provider-id="${escapeHtml(currentAcc.providerId)}" data-remove-uuid="${escapeHtml(currentAcc.uuid)}" type="button" ${saving ? "disabled" : ""}>${tHtml("移除账号")}</button></div>` : ""}
             <button id="modal-cancel-btn" class="btn" type="button" ${saving ? "disabled" : ""}>${tHtml("取消")}</button>
-            <button id="modal-confirm-btn" class="btn primary" type="button" ${saving ? "disabled" : ""}>${isBatch ? (saving ? t("批量导入中...") : t("开始批量导入 ({0} 个)", String(batchItems.length))) : (saving ? (creating ? t("创建中...") : t("保存中...")) : (creating ? t("创建并打开") : t("保存")))}</button>
+            <button id="modal-confirm-btn" class="btn primary" type="button" ${saving ? "disabled" : ""}>${isBatch ? (saving ? t("批量导入中...") : isSlotsBatch ? t("批量创建 ({0} 个)", String(batchCount)) : t("开始批量导入 ({0} 个)", String(batchCount))) : (saving ? (creating ? t("创建中...") : t("保存中...")) : (creating ? t("创建并打开") : t("保存")))}</button>
           </div>
         </div>
       </div>
@@ -11995,6 +12129,7 @@ function renderAccountRowHtml(
             ${timezoneBadgeHtml}
             ${alertBadgeHtml}
           </div>
+          ${acc.remark ? `<div class="account-remark" title="${escapeHtml(acc.remark)}">${escapeHtml(acc.remark)}</div>` : ""}
           ${showManualAliasHint ? `<div class="alias-manual-hint"><span>${tHtml("未获取到邮箱")}</span><button class="inline-rename-link" data-provider-id="${escapeHtml(acc.providerId)}" data-rename-uuid="${escapeHtml(acc.uuid)}" type="button">${tHtml("手动改名")}</button></div>` : ""}
           ${compactSubHtml}
           ${!hasDetail && !isLoggedOut && !hasPageError && !switching && cookieInfo ? `<div class="cookie-expiry-line inline ${cookieInfo.tone}" title="${escapeHtml(cookieInfo.tooltip)}"><span class="cookie-expiry-dot"></span><span>${escapeHtml(cookieInfo.shortText)}</span></div>` : ""}
@@ -12478,13 +12613,13 @@ function renderMobileContactsTab(state: ManagerSnapshot): string {
     .map((p, pIdx) => {
       const groupKey = `provider:${p.id}`;
       const allProviderAccs = state.accounts.filter((a) => a.providerId === p.id);
-      const filteredAccs = query
-        ? allProviderAccs.filter(
-            (a) =>
-              a.alias.toLowerCase().includes(query) ||
-              (a.quotaText ?? "").toLowerCase().includes(query)
-          )
-        : allProviderAccs;
+      const filteredAccs = sortAccountsByQuota(
+        allProviderAccs.filter(
+          (a) =>
+            (!accountTagFilter || (a.tags ?? []).includes(accountTagFilter)) &&
+            accountMatchesQuery(a, query)
+        )
+      );
       if (query && filteredAccs.length === 0) return "";
       const collapsed = !forceExpand && mobileCollapsedGroups.has(groupKey);
       const authedCount = allProviderAccs.filter((a) => a.authState === "authenticated").length;
@@ -15957,6 +16092,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
 function render(): void {
   const root = document.querySelector<HTMLElement>("#app");
   if (!root || !snapshot) return;
+  recordUsageHistory(snapshot);
   document.documentElement.dataset.platform = snapshot.platform;
   const sameModal = modal.kind !== "none" && modal.kind === lastRenderedModalKind;
   saveScrollPosition(sameModal);
@@ -21976,6 +22112,127 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     });
   });
 
+  document.querySelector<HTMLSelectElement>("#account-sort-select")?.addEventListener("change", (ev) => {
+    accountSortMode = (ev.currentTarget as HTMLSelectElement).value === "quota" ? "quota" : "manual";
+    try { localStorage.setItem("maam.accountSortMode", accountSortMode); } catch { /* ignore */ }
+    render();
+  });
+  document.querySelector<HTMLSelectElement>("#account-tag-select")?.addEventListener("change", (ev) => {
+    accountTagFilter = (ev.currentTarget as HTMLSelectElement).value;
+    render();
+  });
+  document.querySelector("#usage-history-btn")?.addEventListener("click", () => {
+    usageHistoryOpen = !usageHistoryOpen;
+    render();
+  });
+  document.querySelector("#check-login-btn")?.addEventListener("click", async () => {
+    if (loginCheckBusy) return;
+    loginCheckBusy = true;
+    loginCheckResult = t("正在检查登录状态...");
+    render();
+    try {
+      for (const acc of state.accounts) {
+        try {
+          if (acc.providerId === "cue") {
+            snapshot = await invoke<ManagerSnapshot>("refresh_cue_account_status", { uuid: acc.uuid });
+          } else if (acc.providerId === "xiaodou") {
+            snapshot = await invoke<ManagerSnapshot>("check_xiaodou_login_status", { uuid: acc.uuid });
+          }
+        } catch { /* 单个失败不中断 */ }
+      }
+      const cur = snapshot ?? state;
+      const offline = cur.accounts.filter((a) => a.authState === "logged_out");
+      const unknown = cur.accounts.filter((a) => a.authState === "unknown");
+      loginCheckResult =
+        t("登录检查完成：共 {0} 个账号，掉线 {1} 个", cur.accounts.length, offline.length) +
+        (offline.length ? `（${offline.map((a) => a.alias).join("、")}）` : "") +
+        (unknown.length ? t("，状态未知 {0} 个", unknown.length) : "");
+    } finally {
+      loginCheckBusy = false;
+      render();
+    }
+  });
+  document.querySelector("#export-config-btn")?.addEventListener("click", () => {
+    const data = {
+      app: "diehao-account-config",
+      version: 1,
+      exportedAt: new Date().toISOString(),
+      accounts: state.accounts.map((a) => ({
+        providerId: a.providerId,
+        alias: a.alias,
+        remark: a.remark ?? "",
+        tags: a.tags ?? [],
+        proxyUrl: a.proxyUrl ?? "",
+        timezone: a.timezone ?? "",
+      })),
+    };
+    const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "diehao-accounts-config.json";
+    a.click();
+    URL.revokeObjectURL(url);
+  });
+  document.querySelector("#import-config-btn")?.addEventListener("click", () => {
+    document.querySelector<HTMLInputElement>("#import-config-file")?.click();
+  });
+  document.querySelector<HTMLInputElement>("#import-config-file")?.addEventListener("change", async (ev) => {
+    const file = (ev.currentTarget as HTMLInputElement).files?.[0];
+    if (!file) return;
+    try {
+      const parsed = JSON.parse(await file.text()) as {
+        accounts?: Array<{ providerId: string; alias: string; remark?: string; tags?: string[]; proxyUrl?: string; timezone?: string }>;
+      };
+      const items = (parsed.accounts ?? []).filter((x) => x.providerId && x.alias);
+      if (!items.length) {
+        loginCheckResult = t("导入失败：文件里没有账号");
+        render();
+        return;
+      }
+      const byProvider = new Map<string, typeof items>();
+      for (const item of items) {
+        const arr = byProvider.get(item.providerId) ?? [];
+        arr.push(item);
+        byProvider.set(item.providerId, arr);
+      }
+      for (const [pid, arr] of byProvider) {
+        const existing = new Set(
+          (snapshot ?? state).accounts.filter((a) => a.providerId === pid).map((a) => a.alias.toLowerCase())
+        );
+        const missing = arr.filter((x) => !existing.has(x.alias.toLowerCase())).map((x) => x.alias);
+        if (missing.length) {
+          const res = await invoke<{ snapshot: ManagerSnapshot }>("batch_add_account_slots", {
+            providerId: pid,
+            aliases: missing,
+            proxyUrl: "",
+            timezone: "",
+          });
+          snapshot = res.snapshot;
+        }
+        for (const item of arr) {
+          const acc = (snapshot ?? state).accounts.find(
+            (a) => a.providerId === pid && a.alias.toLowerCase() === item.alias.toLowerCase()
+          );
+          if (!acc) continue;
+          await callCommand("rename_account", {
+            providerId: pid,
+            uuid: acc.uuid,
+            alias: acc.alias,
+            remark: item.remark ?? "",
+            tags: item.tags ?? [],
+            proxyUrl: item.proxyUrl ?? "",
+            timezone: item.timezone ?? "",
+          });
+        }
+      }
+      loginCheckResult = t("导入完成：{0} 个账号配置（不含登录态，需逐个登录）", items.length);
+    } catch (err) {
+      loginCheckResult = t("导入失败：{0}", String(err));
+    }
+    render();
+  });
+
   const openOfficial = async () => {
     await callCommand("open_official_site", { providerId: provider.id });
   };
@@ -23022,6 +23279,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           kind: "rename",
           account: acc,
           draft: acc.autoAlias ? "" : acc.alias,
+          remarkDraft: acc.remark ?? "",
+          tagsDraft: (acc.tags ?? []).join(", "),
           proxyDraft: acc.proxyUrl ?? "",
           proxyViaRelayDraft: Boolean(acc.proxyViaRelay),
           proxyPoolIdDraft: acc.proxyPoolId ?? "",
@@ -24136,7 +24395,9 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   document.querySelectorAll<HTMLButtonElement>("[data-add-mode]").forEach((btn) => {
     btn.addEventListener("click", () => {
       if (modal.kind !== "add" || modal.saving) return;
-      modal.batchMode = btn.dataset.addMode === "batch";
+      modal.batchMode = btn.dataset.addMode === "batch" || btn.dataset.addMode === "slots";
+      modal.batchKind = btn.dataset.addMode === "slots" ? "slots" : "cookie";
+      modal.batchResult = null;
       modal.error = undefined;
       render();
     });
@@ -24182,14 +24443,21 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       modal.error = undefined;
       document.querySelector("#modal-error-box")?.remove();
     }
-    const items = parseBatchCookieItems(modal.batchTextDraft ?? "", modal.batchFiles ?? []);
+    const isSlots = modal.batchKind === "slots";
+    const count = isSlots
+      ? parseBatchSlotNames(modal.batchTextDraft ?? "").length
+      : parseBatchCookieItems(modal.batchTextDraft ?? "", modal.batchFiles ?? []).length;
     const hint = document.querySelector("#modal-batch-count-hint");
     if (hint) {
-      hint.textContent = t("已识别 {0} 个待导入账号（将统一应用上方代理与时区设置，备注留空自动提取登录邮箱）", String(items.length));
+      hint.textContent = isSlots
+        ? t("已识别 {0} 个账号位（将统一应用上方代理与时区设置，不含密码/Cookie，建好后逐个登录）", String(count))
+        : t("已识别 {0} 个待导入账号（将统一应用上方代理与时区设置，备注留空自动提取登录邮箱）", String(count));
     }
     const confirmBtn = document.querySelector<HTMLButtonElement>("#modal-confirm-btn");
     if (confirmBtn && modal.batchMode && !modal.saving) {
-      confirmBtn.textContent = t("开始批量导入 ({0} 个)", String(items.length));
+      confirmBtn.textContent = isSlots
+        ? t("批量创建 ({0} 个)", String(count))
+        : t("开始批量导入 ({0} 个)", String(count));
     }
   });
 
@@ -25783,7 +26051,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
 
   document
     .querySelectorAll<HTMLInputElement>(
-      "#modal-alias-input, #modal-proxy-input, #modal-timezone-input, #modal-shortcut-input, #modal-group-name-input"
+      "#modal-alias-input, #modal-remark-input, #modal-tags-input, #modal-proxy-input, #modal-timezone-input, #modal-shortcut-input, #modal-group-name-input"
     )
     .forEach((input) => {
       input.addEventListener("input", () => {
@@ -25792,6 +26060,10 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
             modal.proxyDraft = input.value;
             modal.proxyTestResult = null;
             document.querySelector("#proxy-test-result")?.remove();
+          } else if (input.id === "modal-remark-input") {
+            modal.remarkDraft = input.value;
+          } else if (input.id === "modal-tags-input") {
+            modal.tagsDraft = input.value;
           } else if (input.id === "modal-timezone-input") {
             modal.timezoneDraft = input.value;
           } else {
@@ -25856,6 +26128,63 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       const proxyUrl =
         supportsProxy && !proxyPoolId ? currentModal.proxyDraft.trim() : undefined;
       const timezone = currentModal.timezoneDraft.trim();
+
+      if (currentModal.kind === "add" && currentModal.batchMode && currentModal.batchKind === "slots") {
+        const aliases = parseBatchSlotNames(currentModal.batchTextDraft ?? "");
+        if (aliases.length === 0) {
+          currentModal.error = t("请先粘贴账号名或邮箱（一行一个）");
+          render();
+          return;
+        }
+        if (aliases.length > 100) {
+          currentModal.error = t("单次批量创建最多支持 100 个账号");
+          render();
+          return;
+        }
+        currentModal.error = undefined;
+        currentModal.batchResult = null;
+        currentModal.saving = true;
+        render();
+        const proxyViaRelay = supportsProxy && !proxyPoolId ? Boolean(currentModal.proxyViaRelayDraft) : undefined;
+        let done = false;
+        try {
+          const res = await invoke<BatchImportAccountsUiResult & { snapshot: ManagerSnapshot }>(
+            "batch_add_account_slots",
+            {
+              providerId: currentModal.providerId,
+              aliases,
+              proxyUrl: proxyUrl ?? "",
+              timezone,
+              proxyPoolId: proxyPoolId || undefined,
+              proxyPoolNodeId: proxyPoolNodeId || undefined,
+              proxyViaRelay,
+            }
+          );
+          snapshot = res.snapshot;
+          syncViewModeFromSnapshot(snapshot);
+          currentModal.batchResult = {
+            total: res.total,
+            succeeded: res.succeeded,
+            failed: res.failed,
+            results: res.results,
+          };
+          done = res.failed === 0;
+        } catch (err) {
+          currentModal.error = String(err);
+        } finally {
+          currentModal.saving = false;
+          if (modal === currentModal) {
+            render();
+            if (!done) {
+              document.querySelector("#modal-error-box")?.scrollIntoView({ block: "nearest" });
+            }
+          }
+        }
+        if (done && modal === currentModal) {
+          await setModal({ kind: "none" });
+        }
+        return;
+      }
 
       if (currentModal.kind === "add" && currentModal.batchMode) {
         const items = parseBatchCookieItems(
@@ -25939,6 +26268,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
             providerId: currentModal.account.providerId,
             uuid: currentModal.account.uuid,
             alias,
+            remark: (currentModal.remarkDraft ?? "").trim(),
+            tags: (currentModal.tagsDraft ?? "").split(/[,，]/).map((x) => x.trim()).filter(Boolean),
             proxyUrl: proxyUrl ?? "",
             timezone,
             proxyPoolId: supportsProxy ? proxyPoolId ?? "" : undefined,

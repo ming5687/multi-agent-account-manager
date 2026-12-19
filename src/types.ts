@@ -435,6 +435,8 @@ export interface AccountRecord {
   providerId: ProviderId;
   uuid: string;
   alias: string;
+  remark?: string | null;
+  tags?: string[];
   createdAtMs: number;
   autoAlias: boolean;
   proxyUrl: string | null;
