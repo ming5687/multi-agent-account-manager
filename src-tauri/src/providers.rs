@@ -83,7 +83,8 @@ impl ProviderId {
   pub fn is_builtin(&self) -> bool {
     matches!(
       self.as_str(),
-      "muse" | "hark" | "cue" | "xiaodou" | "dot" | "gemini" | "instinct" | "grok"
+      "muse" | "hark" | "cue" | "xiaodou" | "dot" | "gemini" | "instinct" | "grok" | "qqmail"
+        | "mail163"
     )
   }
 
@@ -206,6 +207,20 @@ pub fn builtin_provider_specs() -> Vec<ProviderSpec> {
         "idmsa.apple.com".to_string(),
       ],
     },
+    builtin_web_provider(
+      "qqmail",
+      "QQ邮箱",
+      "https://mail.qq.com/",
+      &["qq.com", "tencent.com", "gtimg.cn", "qpic.cn", "captcha.qq.com"],
+    ),
+    builtin_web_provider(
+      "mail163",
+      "163邮箱",
+      "https://mail.163.com/",
+      &[
+        "163.com", "126.com", "netease.com", "127.net", "126.net", "yeah.net",
+      ],
+    ),
     builtin_web_provider("instinct", "Instinct", "https://app.instinct.com/", &["instinct.com"]),
     builtin_web_provider(
       "grok",

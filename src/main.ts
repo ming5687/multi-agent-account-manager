@@ -280,7 +280,8 @@ function parseBatchSlotNames(rawText: string): string[] {
   const seen = new Set<string>();
   const out: string[] = [];
   for (const line of rawText.split(/[\r\n,;，；]+/)) {
-    const name = line.trim().slice(0, 60);
+    // 只取账号部分：邮箱----密码 / 邮箱|密码 / 邮箱 密码，密码不存不用
+    const name = line.split(/----|\||\s+/)[0].trim().slice(0, 60);
     if (!name) continue;
     const key = name.toLowerCase();
     if (seen.has(key)) continue;
@@ -9543,7 +9544,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                 </div>`}
               </div>
               <textarea id="modal-batch-cookie-input" class="modal-textarea compact-cookie-textarea" rows="5" placeholder="${isSlotsBatch ? tHtml("一行一个账号名或邮箱，例如：\nMuse1号\nMuse2号\nname@example.com") : tHtml("每行一条：a=1; b=2 或 备注----a=1; b=2\n多份 Netscape / JSON 可用独立行 --- 分隔，或直接点右上角批量选择多个 Cookie 文件")}" ${saving ? "disabled" : ""}>${escapeHtml(accountModal.batchTextDraft ?? "")}</textarea>
-              <div class="modal-hint" id="modal-batch-count-hint">${isSlotsBatch ? tHtml("已识别 {0} 个账号位（将统一应用上方代理与时区设置，不含密码/Cookie，建好后逐个登录）", String(batchCount)) : tHtml("已识别 {0} 个待导入账号（将统一应用上方代理与时区设置，备注留空自动提取登录邮箱）", String(batchCount))}</div>
+              <div class="modal-hint" id="modal-batch-count-hint">${isSlotsBatch ? tHtml("已识别 {0} 个账号位（将统一应用上方代理与时区设置；粘贴 邮箱----密码 也只取邮箱，密码不存不用，建好后逐个登录）", String(batchCount)) : tHtml("已识别 {0} 个待导入账号（将统一应用上方代理与时区设置，备注留空自动提取登录邮箱）", String(batchCount))}</div>
               ${accountModal.batchResult ? `
                 <div class="cookie-detail-box ${accountModal.batchResult.failed > 0 ? "warn" : "ok"}" style="margin-top:8px;flex-direction:column;align-items:flex-start;gap:4px;">
                   <div><strong>${tHtml("导入结果：成功 {0} 个，失败 {1} 个", String(accountModal.batchResult.succeeded), String(accountModal.batchResult.failed))}</strong></div>
