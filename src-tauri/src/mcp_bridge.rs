@@ -1214,15 +1214,15 @@ async fn handle_local_mcp_http(
         "serverInfo": { "name": "diehao-desktop", "version": env!("CARGO_PKG_VERSION") }
       }
     }),
-    "tools/list" => json!({
-      "jsonrpc": "2.0",
-      "id": id,
-      "result": { "tools": {
-        let mut tools = desktop_tools_to_mcp_list();
-        tools.extend(muse_account_tools_list());
-        tools
-      } }
-    }),
+    "tools/list" => {
+      let mut tools = desktop_tools_to_mcp_list();
+      tools.extend(muse_account_tools_list());
+      json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": { "tools": tools }
+      })
+    }
     "tools/call" => {
       let tool_name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
       let tool_args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
